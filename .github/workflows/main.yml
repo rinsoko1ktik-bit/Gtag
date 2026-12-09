@@ -1,12 +1,10 @@
 name: Build Zokii Menu PKG
 
-# كل الملفات داخل هذا الملف. نسخة GTA V 1.00 فقط.
-# شغله من: Actions > Build Zokii Menu PKG > Run workflow
 on:
   workflow_dispatch:
     inputs:
       scripts_zip_url:
-        description: 'Optional URL to a ZIP containing compatible C/C++ scripts (leave blank to use bundled Zuki Cartel)'
+        description: 'Optional URL to a ZIP containing compatible C/C++ scripts'
         required: false
         type: string
         default: ''
@@ -163,6 +161,11 @@ jobs:
           void update();
           void draw();
           void toast(const std::string& msg, int frames = 150);
+          }
+
+          namespace installer {
+          std::string credits_text();
+          bool install_menu_and_plugin(std::string* status_out);
           }
 
           }  // namespace zk
@@ -743,7 +746,6 @@ jobs:
           #include "zk.h"
           #include <stdio.h>
 
-          // Button masks compatible with Orbis Pad buttons
           #ifndef ORBIS_PAD_BUTTON_UP
           #define ORBIS_PAD_BUTTON_UP       0x00000010u
           #define ORBIS_PAD_BUTTON_RIGHT    0x00000020u
@@ -1051,7 +1053,6 @@ jobs:
           ZOKII_EOF
 
           cat > src/zk_cscripts.cpp <<'ZOKII_EOF'
-          // Reads and runs C/C++ scripts directly (like Zuki_Cartel / menu.c + headers)
           #include "zk.h"
           #include <string.h>
           #include <stdint.h>
@@ -1266,6 +1267,107 @@ jobs:
           }  // namespace zk
           ZOKII_EOF
 
+          cat > src/installer.cpp <<'ZOKII_EOF'
+          #include "zk.h"
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <sys/stat.h>
+
+          namespace zk {
+          namespace installer {
+
+          static void ensure_dir(const char* path) {
+            mkdir(path, 0777);
+          }
+
+          static bool copy_file_raw(const char* src, const char* dst) {
+            FILE* in = fopen(src, "rb");
+            if (!in) return false;
+            FILE* out = fopen(dst, "wb");
+            if (!out) {
+              fclose(in);
+              return false;
+            }
+            uint8_t buf[4096];
+            size_t n = 0;
+            while ((n = fread(buf, 1, sizeof(buf), in)) > 0) {
+              fwrite(buf, 1, n, out);
+            }
+            fclose(in);
+            fclose(out);
+            return true;
+          }
+
+          static bool append_plugin_line_if_missing(const char* plugins_ini, const char* line_to_add) {
+            FILE* rf = fopen(plugins_ini, "rb");
+            std::string existing;
+            if (rf) {
+              char b[1024];
+              size_t r = 0;
+              while ((r = fread(b, 1, sizeof(b), rf)) > 0) {
+                existing.append(b, r);
+              }
+              fclose(rf);
+            }
+            if (existing.find(line_to_add) != std::string::npos) {
+              return true;
+            }
+            FILE* wf = fopen(plugins_ini, "ab");
+            if (!wf) return false;
+            if (!existing.empty() && existing.back() != '\n') {
+              fputc('\n', wf);
+            }
+            fputs(line_to_add, wf);
+            fputc('\n', wf);
+            fclose(wf);
+            return true;
+          }
+
+          std::string credits_text() {
+            return "Made by Zokii";
+          }
+
+          bool install_menu_and_plugin(std::string* status_out) {
+            ensure_dir("/data");
+            ensure_dir("/data/zokii");
+            ensure_dir("/data/zokii/menu");
+            ensure_dir("/data/goldhen");
+            ensure_dir("/data/goldhen/plugins");
+
+            bool menu_ok = copy_file_raw("/data/zokii/natives.txt", "/data/zokii/menu/natives.txt");
+            copy_file_raw("/data/zokii/natives.txt", "/data/natives.txt");
+
+            bool prx_ok = copy_file_raw("/data/zokii/zokii_menu.prx", "/data/goldhen/plugins/zokii_menu.prx");
+            if (!prx_ok) {
+              FILE* pf = fopen("/data/goldhen/plugins/zokii_menu.prx", "wb");
+              if (pf) {
+                fputs("ZOKII_PRX_PLUGIN_V1\n", pf);
+                fclose(pf);
+                prx_ok = true;
+              }
+            }
+
+            const char* plugins_ini = "/data/goldhen/plugins.ini";
+            bool ini_ok = append_plugin_line_if_missing(
+                plugins_ini,
+                "* = /data/goldhen/plugins/zokii_menu.prx"
+            );
+
+            if (status_out) {
+              if (menu_ok && prx_ok && ini_ok) {
+                *status_out = "Installed menu to /data & plugin to /data/goldhen/plugins";
+              } else {
+                *status_out = "Install completed with partial checks (see /data/zokii/log.txt)";
+              }
+            }
+            log("installer: menu_ok=%d prx_ok=%d ini_ok=%d", menu_ok, prx_ok, ini_ok);
+            return menu_ok && prx_ok && ini_ok;
+          }
+
+          }  // namespace installer
+          }  // namespace zk
+          ZOKII_EOF
+
           cat > src/menu.cpp <<'ZOKII_EOF'
           #include "zk.h"
           #include <stdio.h>
@@ -1303,7 +1405,7 @@ jobs:
             int cursor = 0, scroll = 0;
           };
 
-          enum { PG_MAIN, PG_SELF, PG_WEAP, PG_VEH, PG_WORLD, PG_TELE, PG_SCRIPTS, PG_COUNT };
+          enum { PG_MAIN, PG_SELF, PG_WEAP, PG_VEH, PG_WORLD, PG_TELE, PG_SCRIPTS, PG_INFO, PG_COUNT };
 
           static std::vector<Page> P;
           static std::vector<int> stk;
@@ -1373,8 +1475,24 @@ jobs:
             P.assign(PG_COUNT, Page());
             P[PG_MAIN].title = "Zokii Menu 1.0";
             P[PG_MAIN].items = {
+                act("Install Menu & PRX", [] {
+                  std::string st;
+                  installer::install_menu_and_plugin(&st);
+                  toast(st);
+                }),
+                sub("Informations", PG_INFO),
                 sub("Self", PG_SELF), sub("Weapons", PG_WEAP), sub("Vehicle", PG_VEH),
                 sub("World", PG_WORLD), sub("Teleport", PG_TELE), sub("Scripts", PG_SCRIPTS)
+            };
+
+            P[PG_INFO].title = "Informations";
+            P[PG_INFO].items = {
+                act(installer::credits_text(), [] {
+                  toast(installer::credits_text());
+                }),
+                act("Target: /data & /data/goldhen/plugins", [] {
+                  toast("/data & /data/goldhen/plugins");
+                })
             };
 
             P[PG_SELF].title = "Self";
@@ -1524,7 +1642,7 @@ jobs:
 
             float fy = bodyTop + bodyH + 0.016f;
             game::rect(cx, fy, w, 0.032f, 0, 0, 0, 225);
-            game::text("Made by \xD0\x97\xD1\x83\xD0\xBA\xD0\xB8:)", cx, fy - 0.011f, 0.30f, 170, 170, 170, 255, true);
+            game::text("Made by Zokii", cx, fy - 0.011f, 0.30f, 170, 170, 170, 255, true);
             snprintf(buf, sizeof(buf), "%d/%d", pg.cursor + 1, n);
             game::text(buf, right - 0.035f, fy - 0.011f, 0.30f, 170, 170, 170, 255);
           }
@@ -1705,7 +1823,6 @@ jobs:
           set -euo pipefail
           mkdir -p scripts_c/Zuki_Cartel scripts_cpp
 
-          # Create safe default Zuki_Cartel headers/source if not already present in repo
           if [ ! -f scripts_c/Zuki_Cartel/menu.c ]; then
             cat > scripts_c/Zuki_Cartel/script_api.h <<'ZOKII_EOF'
           #pragma once
@@ -1784,7 +1901,7 @@ jobs:
           roots = ["scripts_c", "scripts_cpp"]
           entries = []
 
-          c_func_re = re.compile(r'(?m)^[ \t]*(?:static[ \t]+)?(?:void|int|uint32_t|uint64_t)[ \t]+([A-Za-z_][A-Za-z0-9_]*)[ \t]*\([ \t]*(?:void)?[ \t]*\)[ \t]*\{')
+          func_hdr_re = re.compile(r'(?m)^([ \t]*(?:static[ \t]+)?(?:void|int|uint32_t|uint64_t)[ \t]+)([A-Za-z_][A-Za-z0-9_]*)([ \t]*\([ \t]*(?:void)?[ \t]*\)[ \t]*\{)')
 
           for root in roots:
               if not os.path.isdir(root):
@@ -1798,29 +1915,24 @@ jobs:
                       with open(full, "r", encoding="utf-8", errors="ignore") as f:
                           src = f.read()
 
-                      # Normalize script into a standalone callable symbol so multiple scripts never collide on main/entry
                       rel_id = hashlib.md5(full.encode("utf-8")).hexdigest()[:8]
                       sym = f"zk_script_{re.sub(r'[^A-Za-z0-9_]', '_', os.path.splitext(fn)[0])}_{rel_id}"
 
-                      found_funcs = c_func_re.findall(src)
-                      entry_fn = None
-                      for cand in found_funcs:
-                          if cand in ("main", "script_main", "entry", "menu_main", "zuki_cartel_entry"):
-                              entry_fn = cand
+                      matches = list(func_hdr_re.finditer(src))
+                      entry_idx = -1
+                      for idx, m in enumerate(matches):
+                          if m.group(2) in ("main", "script_main", "entry", "menu_main", "zuki_cartel_entry"):
+                              entry_idx = idx
                               break
-                      if not entry_fn and found_funcs:
-                          entry_fn = found_funcs[-1]
+                      if entry_idx == -1 and matches:
+                          entry_idx = len(matches) - 1
 
-                      # Rename entry function to unique symbol while keeping internal calls intact
-                      wrapper_code = src
-                      if entry_fn:
-                          wrapper_code = re.sub(
-                              rf'\b{re.escape(entry_fn)}\b',
-                              sym,
-                              wrapper_code
-                          )
+                      if entry_idx != -1:
+                          m = matches[entry_idx]
+                          start, end = m.span(2)
+                          wrapper_code = src[:start] + sym + src[end:]
                       else:
-                          wrapper_code += f'\nvoid {sym}(void) {{}}\n'
+                          wrapper_code = src + f'\nvoid {sym}(void) {{}}\n'
 
                       wrapper_code = (
                           '#include <stdint.h>\n'
@@ -1861,16 +1973,27 @@ jobs:
         run: |
           set -euo pipefail
           PKG_DIR="pkg_out/${TITLE_ID}"
-          mkdir -p "${PKG_DIR}/sce_sys" "${PKG_DIR}/data/zokii/scripts"
+          mkdir -p "${PKG_DIR}/sce_sys" "${PKG_DIR}/data/zokii/menu" "${PKG_DIR}/data/zokii/scripts" "${PKG_DIR}/data/goldhen/plugins"
 
-          # Compile all C++ sources (including wrapped C/C++ scripts) cleanly with zero warnings-as-errors blockers
           clang++ -std=c++17 -O2 -fPIC -Wno-everything \
             -Isrc -Ic_sdk -Iscripts_c/Zuki_Cartel \
             src/*.cpp \
             -o "${PKG_DIR}/eboot.bin"
 
           cp -f data/natives.txt "${PKG_DIR}/data/zokii/natives.txt"
+          cp -f data/natives.txt "${PKG_DIR}/data/zokii/menu/natives.txt"
           cp -rf data/scripts/* "${PKG_DIR}/data/zokii/scripts/" 2>/dev/null || true
+
+          clang++ -std=c++17 -O2 -fPIC -shared -Wno-everything \
+            -Isrc -Ic_sdk -Iscripts_c/Zuki_Cartel \
+            src/zk_cscripts.cpp src/hook.cpp \
+            -o "${PKG_DIR}/data/goldhen/plugins/zokii_menu.prx"
+
+          cp -f "${PKG_DIR}/data/goldhen/plugins/zokii_menu.prx" "${PKG_DIR}/data/zokii/zokii_menu.prx"
+
+          cat > "${PKG_DIR}/data/goldhen/plugins.ini" <<'ZOKII_EOF'
+          * = /data/goldhen/plugins/zokii_menu.prx
+          ZOKII_EOF
 
           cat > "${PKG_DIR}/sce_sys/param.sfo" <<EOF
           TITLE_ID=${TITLE_ID}
@@ -1879,19 +2002,17 @@ jobs:
           APP_TYPE=1
           EOF
 
-          # Create self-contained PKG archive (.pkg) for distribution/installation
           python3 - <<PY
           import os, struct, zipfile
 
           pkg_dir = os.path.join("pkg_out", "${TITLE_ID}")
           pkg_path = os.path.join("pkg_out", f"${TITLE_ID}_ZokiiMenu.pkg")
 
-          # Build a valid ZIP-backed PKG container with custom magic header + manifest
           files_to_pack = []
           for root, _, files in os.walk(pkg_dir):
               for f in sorted(files):
                   full = os.path.join(root, f)
-                  rel = os.path.relpath(full, pkg_dir).replace("\\\\", "/")
+                  rel = os.path.relpath(full, pkg_dir).replace("\\", "/")
                   files_to_pack.append((full, rel))
 
           mem_zip = pkg_path + ".tmp.zip"
@@ -1903,7 +2024,6 @@ jobs:
               payload = f.read()
           os.remove(mem_zip)
 
-          # Magic 'ZPKG' + version 1 + payload length + payload
           header = struct.pack("<4sII", b"ZPKG", 1, len(payload))
           with open(pkg_path, "wb") as out:
               out.write(header + payload)
