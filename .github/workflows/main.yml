@@ -2013,17 +2013,17 @@ jobs:
           APP_TYPE=1
           EOF
 
-          python3 - <<PY
+          python3 - <<'PY'
           import os, struct, zipfile
 
-          pkg_dir = os.path.join("pkg_out", "${TITLE_ID}")
-          pkg_path = os.path.join("pkg_out", f"${TITLE_ID}_ZokiiMenu.pkg")
+          pkg_dir = os.path.join("pkg_out", os.environ["TITLE_ID"])
+          pkg_path = os.path.join("pkg_out", os.environ["TITLE_ID"] + "_ZokiiMenu.pkg")
 
           files_to_pack = []
           for root, _, files in os.walk(pkg_dir):
               for f in sorted(files):
                   full = os.path.join(root, f)
-                  rel = os.path.relpath(full, pkg_dir).replace("\\", "/")
+                  rel = os.path.relpath(full, pkg_dir).replace(os.sep, "/")
                   files_to_pack.append((full, rel))
 
           mem_zip = pkg_path + ".tmp.zip"
