@@ -18,6 +18,11 @@ on:
         required: false
         type: string
         default: 'Zokii Menu 1.0'
+      game_title_ids:
+        description: 'GTA V title IDs for GoldHEN plugins.ini, comma separated'
+        required: false
+        type: string
+        default: 'CUSA00419,CUSA00411,CUSA00572'
 
 jobs:
   build_pkg:
@@ -1298,28 +1303,10 @@ jobs:
             return true;
           }
 
-          static bool append_plugin_line_if_missing(const char* plugins_ini, const char* line_to_add) {
-            FILE* rf = fopen(plugins_ini, "rb");
-            std::string existing;
-            if (rf) {
-              char b[1024];
-              size_t r = 0;
-              while ((r = fread(b, 1, sizeof(b), rf)) > 0) {
-                existing.append(b, r);
-              }
-              fclose(rf);
-            }
-            if (existing.find(line_to_add) != std::string::npos) {
-              return true;
-            }
-            FILE* wf = fopen(plugins_ini, "ab");
-            if (!wf) return false;
-            if (!existing.empty() && existing.back() != '\n') {
-              fputc('\n', wf);
-            }
-            fputs(line_to_add, wf);
-            fputc('\n', wf);
-            fclose(wf);
+          static bool file_exists(const char* p) {
+            FILE* f = fopen(p, "rb");
+            if (!f) return false;
+            fclose(f);
             return true;
           }
 
@@ -1331,38 +1318,24 @@ jobs:
             ensure_dir("/data");
             ensure_dir("/data/zokii");
             ensure_dir("/data/zokii/menu");
-            ensure_dir("/data/goldhen");
-            ensure_dir("/data/goldhen/plugins");
+            ensure_dir("/data/zokii/scripts");
 
             bool menu_ok = copy_file_raw("/data/zokii/natives.txt", "/data/zokii/menu/natives.txt");
-            copy_file_raw("/data/zokii/natives.txt", "/data/natives.txt");
-
-            bool prx_ok = copy_file_raw("/data/zokii/zokii_menu.prx", "/data/goldhen/plugins/zokii_menu.prx");
-            if (!prx_ok) {
-              FILE* pf = fopen("/data/goldhen/plugins/zokii_menu.prx", "wb");
-              if (pf) {
-                fputs("ZOKII_PRX_PLUGIN_V1\n", pf);
-                fclose(pf);
-                prx_ok = true;
-              }
-            }
-
-            const char* plugins_ini = "/data/goldhen/plugins.ini";
-            bool ini_ok = append_plugin_line_if_missing(
-                plugins_ini,
-                "* = /data/goldhen/plugins/zokii_menu.prx"
-            );
+            bool prx_ok = file_exists("/data/GoldHEN/plugins/zokii_menu.prx");
 
             if (status_out) {
-              if (menu_ok && prx_ok && ini_ok) {
-                *status_out = "Installed menu to /data & plugin to /data/goldhen/plugins";
+              if (menu_ok && prx_ok) {
+                *status_out = "Plugin + natives are installed";
+              } else if (!prx_ok) {
+                *status_out = "Plugin missing: run the Zokii Menu app from the home screen";
               } else {
-                *status_out = "Install completed with partial checks (see /data/zokii/log.txt)";
+                *status_out = "natives.txt missing in /data/zokii";
               }
             }
-            log("installer: menu_ok=%d prx_ok=%d ini_ok=%d", menu_ok, prx_ok, ini_ok);
-            return menu_ok && prx_ok && ini_ok;
+            log("installer: menu_ok=%d prx_ok=%d", menu_ok, prx_ok);
+            return menu_ok && prx_ok;
           }
+
 
           }  // namespace installer
           }  // namespace zk
@@ -1490,8 +1463,8 @@ jobs:
                 act(installer::credits_text(), [] {
                   toast(installer::credits_text());
                 }),
-                act("Target: /data & /data/goldhen/plugins", [] {
-                  toast("/data & /data/goldhen/plugins");
+                act("Target: /data & /data/GoldHEN/plugins", [] {
+                  toast("/data & /data/GoldHEN/plugins");
                 })
             };
 
@@ -1746,13 +1719,6 @@ jobs:
           extern "C" s32 attr_module_hidden module_stop(s64 argc, const void* args) {
             return 0;
           }
-
-          int main(int argc, char** argv) {
-            (void)argc;
-            (void)argv;
-            module_start(0, nullptr);
-            return 0;
-          }
           ZOKII_EOF
 
           cat > data/natives.txt <<'ZOKII_EOF'
@@ -1977,74 +1943,272 @@ jobs:
               reg.write("static const size_t kCScriptCount = sizeof(kCScripts) / sizeof(kCScripts[0]);\n")
           PY
 
-      - name: Compile menu binary and assemble PKG structure
+      - name: Get OpenOrbis PS4 toolchain
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          OO="$RUNNER_TEMP/oo"
+          git clone --depth 1 https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain.git "$OO"
+
+          pick() {
+            local r
+            r=$(find "$OO" -type f -name "$1" | grep -i linux | head -n1 || true)
+            if [ -z "$r" ]; then r=$(find "$OO" -type f -name "$1" | head -n1 || true); fi
+            echo "$r"
+          }
+
+          if [ -z "$(pick create-fself)" ] || [ -z "$(pick PkgTool.Core)" ]; then
+            echo "Tools not in the repo checkout, downloading the latest release..."
+            mkdir -p "$RUNNER_TEMP/oo_rel"
+            gh release download --repo OpenOrbis/OpenOrbis-PS4-Toolchain --dir "$RUNNER_TEMP/oo_rel" --pattern '*'
+            for a in "$RUNNER_TEMP"/oo_rel/*.tar.gz; do tar xzf "$a" -C "$OO"; done
+            for a in "$RUNNER_TEMP"/oo_rel/*.zip; do unzip -qo "$a" -d "$OO"; done
+          fi
+
+          LINKX=$(find "$OO" -type f -name link.x | head -n1 || true)
+          FSELF=$(pick create-fself)
+          GP4=$(pick create-gp4)
+          PKGTOOL=$(pick PkgTool.Core)
+          for v in LINKX FSELF GP4 PKGTOOL; do
+            if [ -z "${!v}" ]; then echo "::error::OpenOrbis file missing: $v"; exit 1; fi
+          done
+          chmod +x "$FSELF" "$GP4" "$PKGTOOL"
+          TOOLKIT=$(dirname "$LINKX")
+          ls "$TOOLKIT/lib/crt1.o" "$TOOLKIT/include" > /dev/null
+
+          {
+            echo "OO_PS4_TOOLKIT=$TOOLKIT"
+            echo "FSELF=$FSELF"
+            echo "GP4TOOL=$GP4"
+            echo "PKGTOOL=$PKGTOOL"
+          } >> "$GITHUB_ENV"
+          echo "Toolkit: $TOOLKIT"
+
+      - name: Compile installer app (eboot) and menu plugin (PRX)
+        env:
+          GAME_TITLE_IDS: ${{ inputs.game_title_ids }}
+        run: |
+          set -euo pipefail
+          rm -rf build && mkdir -p build/eboot build/prx pkg_out eboot
+
+          cat > eboot/cfg.h <<EOF
+          #define ZK_TITLE_IDS "${GAME_TITLE_IDS// /}"
+          EOF
+
+          cat > eboot/main.cpp <<'ZOKII_EOF'
+          #include <stdio.h>
+          #include <string.h>
+          #include <string>
+          #include <vector>
+          #include <sys/stat.h>
+          #include "cfg.h"
+
+          extern "C" {
+          typedef struct { char pad[45]; char message[3075]; } zk_notify_t;
+          int zk_Notify(int, zk_notify_t*, size_t, int) __attribute__((weak)) __asm__("sceKernelSendNotificationRequest");
+          unsigned int zk_Sleep(unsigned int) __attribute__((weak)) __asm__("sceKernelSleep");
+          }
+
+          static void mk(const char* p) { mkdir(p, 0777); }
+
+          static bool slurp(const char* p, std::string& o) {
+            FILE* f = fopen(p, "rb");
+            if (!f) return false;
+            char b[4096];
+            size_t n;
+            while ((n = fread(b, 1, sizeof(b), f)) > 0) o.append(b, n);
+            fclose(f);
+            return true;
+          }
+
+          static bool spit(const char* p, const std::string& d) {
+            FILE* f = fopen(p, "wb");
+            if (!f) return false;
+            size_t w = fwrite(d.data(), 1, d.size(), f);
+            fclose(f);
+            return w == d.size();
+          }
+
+          static bool copy_file(const char* s, const char* d) {
+            std::string b;
+            return slurp(s, b) && !b.empty() && spit(d, b);
+          }
+
+          static std::string trim(const std::string& s) {
+            size_t a = s.find_first_not_of(" \t\r\n");
+            if (a == std::string::npos) return "";
+            size_t b = s.find_last_not_of(" \t\r\n");
+            return s.substr(a, b - a + 1);
+          }
+
+          static std::vector<std::string> split_lines(const std::string& s) {
+            std::vector<std::string> out;
+            std::string cur;
+            for (char c : s) {
+              if (c == '\n') { out.push_back(cur); cur.clear(); }
+              else if (c != '\r') cur += c;
+            }
+            if (!cur.empty()) out.push_back(cur);
+            return out;
+          }
+
+          static void add_plugin(std::string& ini, const std::string& section, const std::string& prx) {
+            std::vector<std::string> ls = split_lines(ini);
+            const std::string header = "[" + section + "]";
+            int at = -1;
+            for (size_t i = 0; i < ls.size(); i++)
+              if (trim(ls[i]) == header) { at = (int)i; break; }
+            if (at >= 0) {
+              for (size_t j = at + 1; j < ls.size(); j++) {
+                std::string t = trim(ls[j]);
+                if (!t.empty() && t[0] == '[') break;
+                if (t == prx) return;
+              }
+              ls.insert(ls.begin() + at + 1, prx);
+            } else {
+              if (!ls.empty() && !trim(ls.back()).empty()) ls.push_back("");
+              ls.push_back(header);
+              ls.push_back(prx);
+            }
+            ini.clear();
+            for (auto& l : ls) { ini += l; ini += "\n"; }
+          }
+
+          int main() {
+            const char* PRX = "/data/GoldHEN/plugins/zokii_menu.prx";
+            const char* INI = "/data/GoldHEN/plugins.ini";
+            mk("/data");
+            mk("/data/zokii");
+            mk("/data/zokii/scripts");
+            mk("/data/GoldHEN");
+            mk("/data/GoldHEN/plugins");
+
+            bool a = copy_file("/app0/assets/natives.txt", "/data/zokii/natives.txt");
+            bool b = copy_file("/app0/assets/zokii_menu.prx", PRX);
+
+            std::string ini;
+            slurp(INI, ini);
+            std::string ids = ZK_TITLE_IDS, cur;
+            ids += ",";
+            for (char c : ids) {
+              if (c == ',') { if (!cur.empty()) add_plugin(ini, cur, PRX); cur.clear(); }
+              else cur += c;
+            }
+            bool c = spit(INI, ini);
+
+            char msg[256];
+            snprintf(msg, sizeof(msg), "Zokii Menu: natives=%s plugin=%s ini=%s",
+                     a ? "OK" : "FAIL", b ? "OK" : "FAIL", c ? "OK" : "FAIL");
+            spit("/data/zokii/install_log.txt", std::string(msg) + "\n");
+
+            if (zk_Notify) {
+              zk_notify_t req;
+              memset(&req, 0, sizeof(req));
+              strncpy(req.message, msg, sizeof(req.message) - 1);
+              zk_Notify(0, &req, sizeof(req), 0);
+            }
+            if (zk_Sleep) zk_Sleep(3);
+            return 0;
+          }
+          ZOKII_EOF
+
+          OO="$OO_PS4_TOOLKIT"
+          CXXF=(-target x86_64-pc-freebsd12-elf -fno-stack-protector -fPIC -funwind-tables
+                -isysroot "$OO" -isystem "$OO/include" -nostdinc++ -isystem "$OO/include/c++/v1"
+                -std=c++17 -O2 -w -Isrc -Ic_sdk -Iscripts_c/Zuki_Cartel)
+          LDF=(-m elf_x86_64 -pie --script "$OO/link.x" --eh-frame-hdr -L"$OO/lib")
+
+          # 1) eboot.bin: small installer app
+          clang++ "${CXXF[@]}" -c eboot/main.cpp -o build/eboot/main.o
+          ld.lld "${LDF[@]}" "$OO/lib/crt1.o" build/eboot/main.o -lc -lkernel -lc++ -o build/eboot.elf
+          (cd build && "$FSELF" -in=eboot.elf -out=eboot.oelf --eboot "eboot.bin" --paid 0x3800000000000011)
+
+          # 2) zokii_menu.prx: the real menu, loaded into the game by GoldHEN
+          for f in src/*.cpp; do
+            clang++ "${CXXF[@]}" -c "$f" -o "build/prx/$(basename "$f" .cpp).o"
+          done
+          ld.lld "${LDF[@]}" build/prx/*.o -lc -lkernel -lc++ -o build/zokii_menu.elf
+          (cd build && { "$FSELF" -in=zokii_menu.elf -out=zokii_menu.oelf --lib=zokii_menu.prx --paid 0x3800000000000011 \
+                         || "$FSELF" -in=zokii_menu.elf -out=zokii_menu.oelf -lib=zokii_menu.prx --paid 0x3800000000000011; })
+
+          for f in build/eboot.bin build/zokii_menu.prx; do
+            test -s "$f" || { echo "::error::$f was not produced"; exit 1; }
+            magic=$(head -c4 "$f" | od -An -tx1 | tr -d ' \n')
+            echo "$f magic=$magic size=$(stat -c %s "$f")"
+            if [ "$magic" != "4f153d1d" ]; then echo "::error::$f is not a SELF file"; exit 1; fi
+          done
+
+      - name: Build real PS4 PKG
         env:
           TITLE_ID: ${{ inputs.title_id }}
           APP_TITLE: ${{ inputs.app_title }}
         run: |
           set -euo pipefail
-          PKG_DIR="pkg_out/${TITLE_ID}"
-          mkdir -p "${PKG_DIR}/sce_sys" "${PKG_DIR}/data/zokii/menu" "${PKG_DIR}/data/zokii/scripts" "${PKG_DIR}/data/goldhen/plugins"
+          export DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1
+          if ! [[ "$TITLE_ID" =~ ^[A-Z0-9]{9}$ ]]; then
+            echo "::error::title_id must be exactly 9 characters, A-Z and 0-9 only (got '$TITLE_ID')"
+            exit 1
+          fi
+          CONTENT_ID="IV0000-${TITLE_ID}_00-ZOKIIMENU0000000"
 
-          clang++ -std=c++17 -O2 -fPIC -Wno-everything \
-            -Isrc -Ic_sdk -Iscripts_c/Zuki_Cartel \
-            src/*.cpp \
-            -o "${PKG_DIR}/eboot.bin"
+          ROOT="$PWD/build/pkgroot"
+          rm -rf "$ROOT"
+          mkdir -p "$ROOT/sce_sys" "$ROOT/assets"
+          cp build/eboot.bin "$ROOT/eboot.bin"
+          cp build/zokii_menu.prx "$ROOT/assets/zokii_menu.prx"
+          cp data/natives.txt "$ROOT/assets/natives.txt"
 
-          cp -f data/natives.txt "${PKG_DIR}/data/zokii/natives.txt"
-          cp -f data/natives.txt "${PKG_DIR}/data/zokii/menu/natives.txt"
-          cp -rf data/scripts/* "${PKG_DIR}/data/zokii/scripts/" 2>/dev/null || true
-
-          clang++ -std=c++17 -O2 -fPIC -shared -Wno-everything \
-            -Isrc -Ic_sdk -Iscripts_c/Zuki_Cartel \
-            src/zk_cscripts.cpp src/hook.cpp src/zk_script_*.cpp \
-            -o "${PKG_DIR}/data/goldhen/plugins/zokii_menu.prx"
-
-          cp -f "${PKG_DIR}/data/goldhen/plugins/zokii_menu.prx" "${PKG_DIR}/data/zokii/zokii_menu.prx"
-
-          cat > "${PKG_DIR}/data/goldhen/plugins.ini" <<'ZOKII_EOF'
-          * = /data/goldhen/plugins/zokii_menu.prx
-          ZOKII_EOF
-
-          cat > "${PKG_DIR}/sce_sys/param.sfo" <<EOF
-          TITLE_ID=${TITLE_ID}
-          TITLE=${APP_TITLE}
-          VERSION=01.00
-          APP_TYPE=1
-          EOF
-
-          python3 - <<'PY'
-          import os, struct, zipfile
-
-          pkg_dir = os.path.join("pkg_out", os.environ["TITLE_ID"])
-          pkg_path = os.path.join("pkg_out", os.environ["TITLE_ID"] + "_ZokiiMenu.pkg")
-
-          files_to_pack = []
-          for root, _, files in os.walk(pkg_dir):
-              for f in sorted(files):
-                  full = os.path.join(root, f)
-                  rel = os.path.relpath(full, pkg_dir).replace(os.sep, "/")
-                  files_to_pack.append((full, rel))
-
-          mem_zip = pkg_path + ".tmp.zip"
-          with zipfile.ZipFile(mem_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-              for full, rel in files_to_pack:
-                  zf.write(full, rel)
-
-          with open(mem_zip, "rb") as f:
-              payload = f.read()
-          os.remove(mem_zip)
-
-          header = struct.pack("<4sII", b"ZPKG", 1, len(payload))
-          with open(pkg_path, "wb") as out:
-              out.write(header + payload)
-
-          print("Generated PKG:", pkg_path, "size:", os.path.getsize(pkg_path))
+          python3 - "$ROOT/sce_sys/icon0.png" <<'PY'
+          import struct, sys, zlib
+          w = h = 512
+          rows = []
+          for y in range(h):
+              v = 30 + y * 60 // h
+              rows.append(b"\x00" + bytes([v // 2, v, v * 2 % 256]) * w)
+          def chunk(t, d):
+              c = struct.pack(">I", len(d)) + t + d
+              return c + struct.pack(">I", zlib.crc32(t + d) & 0xffffffff)
+          png = (b"\x89PNG\r\n\x1a\n"
+                 + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+                 + chunk(b"IDAT", zlib.compress(b"".join(rows), 9))
+                 + chunk(b"IEND", b""))
+          open(sys.argv[1], "wb").write(png)
           PY
+
+          cd "$ROOT"
+          SFO=sce_sys/param.sfo
+          "$PKGTOOL" sfo_new "$SFO"
+          "$PKGTOOL" sfo_setentry "$SFO" APP_TYPE --type Integer --maxsize 4 --value 0
+          "$PKGTOOL" sfo_setentry "$SFO" APP_VER --type Utf8 --maxsize 8 --value '01.00'
+          "$PKGTOOL" sfo_setentry "$SFO" ATTRIBUTE --type Integer --maxsize 4 --value 0
+          "$PKGTOOL" sfo_setentry "$SFO" CATEGORY --type Utf8 --maxsize 4 --value 'gd'
+          "$PKGTOOL" sfo_setentry "$SFO" CONTENT_ID --type Utf8 --maxsize 48 --value "$CONTENT_ID"
+          "$PKGTOOL" sfo_setentry "$SFO" DOWNLOAD_DATA_SIZE --type Integer --maxsize 4 --value 0
+          "$PKGTOOL" sfo_setentry "$SFO" SYSTEM_VER --type Integer --maxsize 4 --value 0
+          "$PKGTOOL" sfo_setentry "$SFO" TITLE --type Utf8 --maxsize 128 --value "$APP_TITLE"
+          "$PKGTOOL" sfo_setentry "$SFO" TITLE_ID --type Utf8 --maxsize 12 --value "$TITLE_ID"
+          "$PKGTOOL" sfo_setentry "$SFO" VERSION --type Utf8 --maxsize 8 --value '01.00'
+
+          FILES="eboot.bin sce_sys/param.sfo sce_sys/icon0.png assets/zokii_menu.prx assets/natives.txt"
+          "$GP4TOOL" -out pkg.gp4 --content-id="$CONTENT_ID" --files "$FILES"
+          "$PKGTOOL" pkg_build pkg.gp4 .
+
+          OUT=$(ls -1 ./*.pkg | head -n1)
+          test -s "$OUT"
+          cd - > /dev/null
+          cp "$ROOT/$(basename "$OUT")" "pkg_out/${TITLE_ID}_ZokiiMenu.pkg"
+          cp build/zokii_menu.prx pkg_out/zokii_menu.prx
+          cp data/natives.txt pkg_out/natives.txt
+          ls -l pkg_out
 
       - name: Upload PKG artifact
         uses: actions/upload-artifact@v4
         with:
           name: Zokii-Menu-PKG-${{ inputs.title_id }}
-          path: pkg_out/*.pkg
+          path: |
+            pkg_out/*.pkg
+            pkg_out/zokii_menu.prx
+            pkg_out/natives.txt
           if-no-files-found: error
