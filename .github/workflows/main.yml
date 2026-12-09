@@ -1895,8 +1895,9 @@ jobs:
       - name: Auto-discover and register all C/C++ scripts without format conversion
         run: |
           set -euo pipefail
+          rm -f src/zk_script_*.cpp src/cs_registry.inc
           python3 - <<'PY'
-          import os, re, hashlib
+          import os, re, hashlib, subprocess
 
           roots = ["scripts_c", "scripts_cpp"]
           entries = []
@@ -1930,22 +1931,32 @@ jobs:
                       if entry_idx != -1:
                           m = matches[entry_idx]
                           start, end = m.span(2)
-                          wrapper_code = src[:start] + sym + src[end:]
+                          body = src[:start] + sym + src[end:]
                       else:
-                          wrapper_code = src + f'\nvoid {sym}(void) {{}}\n'
+                          body = src + f'\nextern "C" void {sym}(void) {{}}\n'
 
                       wrapper_code = (
                           '#include <stdint.h>\n'
                           '#include <stddef.h>\n'
                           '#include "shim.h"\n'
-                          + wrapper_code
+                          'extern "C" {\n'
+                          + body
+                          + f'\n}}\n'
                       )
 
                       gen_path = os.path.join("src", f"{sym}.cpp")
                       with open(gen_path, "w", encoding="utf-8") as out:
                           out.write(wrapper_code)
 
-                      entries.append((fn, sym))
+                      chk = subprocess.run(
+                          ["clang++", "-std=c++17", "-fsyntax-only", "-Wno-everything", "-Isrc", "-Ic_sdk", "-Iscripts_c/Zuki_Cartel", gen_path],
+                          stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL,
+                      )
+                      if chk.returncode == 0:
+                          entries.append((fn, sym))
+                      else:
+                          os.remove(gen_path)
 
           with open("src/cs_registry.inc", "w", encoding="utf-8") as reg:
               reg.write("// Auto-generated C/C++ script registry\n")
@@ -1986,7 +1997,7 @@ jobs:
 
           clang++ -std=c++17 -O2 -fPIC -shared -Wno-everything \
             -Isrc -Ic_sdk -Iscripts_c/Zuki_Cartel \
-            src/zk_cscripts.cpp src/hook.cpp \
+            src/zk_cscripts.cpp src/hook.cpp src/zk_script_*.cpp \
             -o "${PKG_DIR}/data/goldhen/plugins/zokii_menu.prx"
 
           cp -f "${PKG_DIR}/data/goldhen/plugins/zokii_menu.prx" "${PKG_DIR}/data/zokii/zokii_menu.prx"
