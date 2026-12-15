@@ -89,6 +89,8 @@ jobs:
           bool ready();
           uint64_t call_raw(const char* name, const uint64_t* a, int n, uint64_t* ret);
           uint64_t call_hash(uint64_t hash, const uint64_t* a, int n, uint64_t* ret);
+          extern int trace_budget;
+          extern int cur_frame;
           bool install_tick_hook(void (*fn)());
           uint32_t tick_hits();
           size_t patched_total();
@@ -749,10 +751,16 @@ jobs:
             return rb[0];
           }
 
+          int trace_budget = 0;
+          int cur_frame = 0;
+
           uint64_t call_hash(uint64_t hash, const uint64_t* a, int n, uint64_t* ret) {
+            if (trace_budget > 0) { trace_budget--; log("native %016llx (%d args)", (unsigned long long)hash, n); }
             if (hash == 0x4EDE34FBADD967A6ULL) { co::yield(n > 0 ? (int)a[0] : 0); return 0; }  // WAIT
             if (hash == 0x1090044AD1DA76FAULL) return 0;  // TERMINATE
-            // menu buttons are read straight from the controller, so script menus always respond
+            // menu buttons: the controller reading and the game's own answer are combined
+            bool icept = false, icJust = false, icOurs = false;
+            int ctl = 0;
               if (n >= 2 && input::has_handle()) {
                 bool just = hash == 0x580417101DDB492FULL || hash == 0x91AEF906BCA88877ULL;
                 bool down = hash == 0xF3A21BCD95725A4AULL || hash == 0xE2587F8CBBD87B1DULL;
@@ -767,11 +775,7 @@ jobs:
                   case 205: b = 0x0400; break;            // L1
                   case 206: b = 0x0800; break;            // R1
                 }
-                if (b && (just || down)) {
-                  uint64_t v = !menu::is_open() && (just ? input::pressed(b) : input::held(b));
-                  if (ret) ret[0] = v;
-                  return v;
-                }
+                if (b && (just || down)) { icept = true; ctl = (int)a[1] & 255; icJust = just; icOurs = !menu::is_open() && (just ? input::pressed(b) : input::held(b)); }
               }
             if (!g_table) return 0;
             static std::unordered_map<uint64_t, Handler> cache;
@@ -797,6 +801,19 @@ jobs:
             c.argc = (uint32_t)n;
             c.args = args;
             h(&c);
+            if (icept) {
+              static int lastFire[256];
+              bool v = icOurs || (!menu::is_open() && (rb[0] & 0xFF));
+              if (icJust) {
+                if (v) {
+                  if (cur_frame - lastFire[ctl] < 6 && lastFire[ctl] != cur_frame) v = false;
+                  else lastFire[ctl] = cur_frame;
+                } else if (lastFire[ctl] == cur_frame) {
+                  v = true;
+                }
+              }
+              rb[0] = v;
+            }
             if (ret) memcpy(ret, rb, 4 * 8);
             return rb[0];
           }
@@ -4146,7 +4163,8 @@ jobs:
             g_tmpTop = 0;
             g_abort = false;
             g_run = true;
-            zc_log("zc: loaded %s (%d parse problems)", path.c_str(), g_P->errors);
+            zk::game::trace_budget = 600;
+          zc_log("zc: loaded %s (%d parse problems)", path.c_str(), g_P->errors);
             return true;
           }
 
@@ -4595,12 +4613,18 @@ jobs:
             if (++ticks == 900 && !zk::input::has_handle()) zk_notify("Zokii: controller not found - menu cannot open", false);
             static uint64_t last = 0;
             static bool busy = false;
+            static uintptr_t owner = 0;
+            uintptr_t me_tp;
+            __asm__ volatile("movq %%fs:0, %0" : "=r"(me_tp));
+            if (!owner) owner = me_tp;
+            if (me_tp != owner) return;
             if (busy) return;
             busy = true;
             static int lastFrame = -1;
             int frame = zk::game::call<int>("GET_FRAME_COUNT");
             if (frame && frame == lastFrame) { busy = false; return; }
             lastFrame = frame;
+            zk::game::cur_frame = frame ? frame : zk::game::cur_frame + 1;
             uint64_t now = now_us();
             if (!frame && last && now && (now - last < 8000)) { busy = false; return; }
             int dt = (last && now) ? (int)((now - last) / 1000) : 16;
